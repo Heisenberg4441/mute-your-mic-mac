@@ -1,0 +1,71 @@
+name: build
+
+on:
+  push:
+    branches: [master]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write # нужно для создания релиза по тегу
+
+jobs:
+  build:
+    # macos-15 и новее: BitwiseCopyable требует Swift 6, на Xcode 15 не соберётся.
+    runs-on: macos-15
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Версии инструментов
+        run: |
+          sw_vers
+          swiftc --version
+          xcrun --show-sdk-version
+
+      - name: Сборка и упаковка
+        run: |
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            # v1.2.3 -> 1.2.3
+            export MICMUTE_VERSION="${GITHUB_REF_NAME#v}"
+          fi
+          export MICMUTE_BUILD="${GITHUB_RUN_NUMBER}"
+          ./build.sh --dist
+
+      - name: Проверка бандла
+        run: |
+          APP=build/MicMute.app
+          test "$(lipo -archs "${APP}/Contents/MacOS/MicMute")" = "x86_64 arm64"
+          codesign --verify --strict "${APP}"
+          plutil -lint "${APP}/Contents/Info.plist"
+          # Планка ниже 13.0 означала бы, что автозапуск собрался не тем таргетом.
+          otool -l "${APP}/Contents/MacOS/MicMute" \
+            | grep -A3 LC_BUILD_VERSION | grep -q "minos 13.0"
+          # Микрофонного разрешения в бандле быть не должно: звук мы не читаем.
+          if plutil -p "${APP}/Contents/Info.plist" | grep -q NSMicrophoneUsageDescription; then
+            echo "NSMicrophoneUsageDescription не должен присутствовать" >&2
+            exit 1
+          fi
+
+      - name: Проверка CLI
+        run: |
+          # На раннере нет устройства ввода, поэтому проверяем только то, что
+          # бинарь запускается и корректно разбирает аргументы.
+          ./build/micmutectl --help
+          ! ./build/micmutectl bogus
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MicMute
+          path: dist/MicMute-*.zip
+          if-no-files-found: error
+
+      - name: Релиз
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" dist/MicMute-*.zip \
+            --title "MicMute ${GITHUB_REF_NAME}" \
+            --notes-file .github/release-notes.md
