@@ -20,10 +20,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var permissionItem: NSMenuItem!
     private var permissionSeparator: NSMenuItem!
     private var loginItem: NSMenuItem!
+    private var hudItem: NSMenuItem!
 
     private var controller: MuteController?
     private var watcher: DefaultInputDeviceWatcher?
     private var keyTap: KeyTap?
+    private let hud = MuteHUD()
     private var permissionTimer: Timer?
     private var didShowPermissionAlert = false
 
@@ -47,6 +49,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         startKeyTap()
 
+        // Заводим окно плашки заранее, чтобы самое первое нажатие не ждало
+        // создания поверхности в window server.
+        hud.prewarm()
+
+        syncLoginItem()
+
         updateUI()
     }
 
@@ -54,6 +62,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // Состояние mute намеренно не сбрасываем: это системное свойство устройства,
         // и молча его менять при выходе было бы неожиданно.
         keyTap?.stop()
+        hud.dismiss()
     }
 
     // MARK: - Меню
@@ -81,6 +90,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         menu.addItem(.separator())
 
+        hudItem = NSMenuItem(
+            title: "Показывать плашку на экране",
+            action: #selector(toggleScreenNotification),
+            keyEquivalent: ""
+        )
+        hudItem.target = self
+        menu.addItem(hudItem)
+
         loginItem = NSMenuItem(
             title: "Запускать при входе",
             action: #selector(toggleLoginItem),
@@ -91,11 +108,68 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         menu.addItem(.separator())
 
+        // Версия видна в меню, чтобы после обновления можно было убедиться,
+        // что запущена именно новая сборка, а не осталась старая копия.
+        let versionItem = NSMenuItem(title: versionDescription, action: nil, keyEquivalent: "")
+        versionItem.isEnabled = false
+        menu.addItem(versionItem)
+
         let quitItem = NSMenuItem(
             title: "Выйти", action: #selector(quit), keyEquivalent: "q"
         )
         quitItem.target = self
         menu.addItem(quitItem)
+    }
+
+    private var versionDescription: String {
+        // У голого бинаря без бандла infoDictionary пуст (не nil) — версии
+        // взяться неоткуда, и это нормальный режим запуска для разработки.
+        guard let short = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String else {
+            return "MicMute (сборка из исходников)"
+        }
+        guard let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String else {
+            return "MicMute \(short)"
+        }
+        return "MicMute \(short) (\(build))"
+    }
+
+    // MARK: - Плашка на экране
+    //
+    // Хранится в UserDefaults.standard, то есть в домене com.mihailkiselev.micmute —
+    // он отдельный от com.mihailkiselev.micmute.state, где лежит сохранённая
+    // громкость. Оба перечислены в uninstall.sh.
+
+    private static let screenNotificationKey = "showsScreenNotification"
+
+    private var showsScreenNotification: Bool {
+        get {
+            // Ключа нет у того, кто ни разу не трогал настройку, — плашка включена.
+            UserDefaults.standard.object(forKey: Self.screenNotificationKey) as? Bool ?? true
+        }
+        set { UserDefaults.standard.set(newValue, forKey: Self.screenNotificationKey) }
+    }
+
+    @objc private func toggleScreenNotification() {
+        showsScreenNotification.toggle()
+        if showsScreenNotification {
+            // Сразу показываем, что именно включили.
+            hud.show(muted: isMuted)
+        } else {
+            hud.dismiss()
+        }
+        updateUI()
+    }
+
+    private func showHUD(muted: Bool) {
+        guard showsScreenNotification else { return }
+        hud.show(muted: muted)
+    }
+
+    /// Короткий текст, а не `problem`: описания ошибок CoreAudio занимают
+    /// несколько строк и в плашку не помещаются. Подробности остаются в меню.
+    private func showHUDProblem(_ text: String) {
+        guard showsScreenNotification else { return }
+        hud.showProblem(text)
     }
 
     // MARK: - Автозапуск
@@ -105,21 +179,55 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private var isBundled: Bool { Bundle.main.bundleIdentifier != nil }
 
+    private static let wantsLoginItemKey = "wantsLaunchAtLogin"
+
+    /// Намерение пользователя хранится отдельно от статуса службы: замена бандла
+    /// при обновлении меняет code identity, а привязка login item к ней у
+    /// приложения без сертификата разработчика хрупкая. Без своей записи после
+    /// обновления автозапуск молча пропал бы.
+    private var wantsLoginItem: Bool {
+        get { UserDefaults.standard.bool(forKey: Self.wantsLoginItemKey) }
+        set { UserDefaults.standard.set(newValue, forKey: Self.wantsLoginItemKey) }
+    }
+
     @objc private func toggleLoginItem() {
         guard isBundled else { return }
         let service = SMAppService.mainApp
+        let shouldEnable = service.status != .enabled
         do {
-            if service.status == .enabled {
-                try service.unregister()
-            } else {
+            if shouldEnable {
                 try service.register()
+            } else {
+                try service.unregister()
             }
+            wantsLoginItem = shouldEnable
             problem = nil
         } catch {
             problem = "автозапуск: \(error.localizedDescription)"
             reportToStderr(error)
         }
         updateUI()
+    }
+
+    /// Приводит регистрацию в соответствие с намерением пользователя — на случай,
+    /// если она не пережила замену бандла при обновлении.
+    private func syncLoginItem() {
+        guard isBundled else { return }
+        let service = SMAppService.mainApp
+        if service.status == .enabled {
+            // Ключа могло не быть вовсе: автозапуск включили раньше, чем
+            // приложение стало хранить намерение отдельно от статуса службы.
+            wantsLoginItem = true
+            return
+        }
+        // .requiresApproval — регистрация жива и ждёт пользователя
+        // в Настройках; перерегистрация её только сбросит.
+        guard wantsLoginItem, service.status != .requiresApproval else { return }
+        do {
+            try service.register()
+        } catch {
+            reportToStderr(error)
+        }
     }
 
     private func updateLoginItem() {
@@ -184,18 +292,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func toggleMute() {
-        guard let controller else {
+        if controller == nil {
+            // Устройство могло появиться уже после старта — поднимаем контроллер
+            // и всё-таки отрабатываем нажатие, а не теряем его молча.
             loadController(adoptHardwareState: true)
+        }
+        guard let controller else {
             updateUI()
+            showHUDProblem("Микрофон недоступен")
             return
         }
         do {
             let outcome = try controller.toggle()
             isMuted = outcome.isMuted
             problem = nil
+            showHUD(muted: isMuted)
         } catch {
             problem = "\(error)"
             reportToStderr(error)
+            showHUDProblem("Не удалось переключить микрофон")
         }
         updateUI()
     }
@@ -265,9 +380,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         Системные настройки → Конфиденциальность и безопасность → \
         Универсальный доступ → включить MicMute.
+
+        Если MicMute уже есть в списке и тумблер выглядит включённым — это след \
+        прошлой версии: после обновления система считает приложение новым. \
+        Удали запись кнопкой «−» и добавь заново.
         """
         alert.addButton(withTitle: "Открыть настройки")
         alert.addButton(withTitle: "Позже")
+
+        // Приложение .accessory и активным не бывает — без этого диалог мог бы
+        // открыться позади чужого полноэкранного окна. После обновления путь
+        // сюда штатный, а не редкий, поэтому случай не гипотетический. Это
+        // единственное место, где фокус забирать и нужно.
+        NSApp.activate(ignoringOtherApps: true)
 
         if alert.runModal() == .alertFirstButtonReturn {
             openAccessibilitySettings()
@@ -342,6 +467,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         permissionItem.isHidden = tapActive
         permissionSeparator.isHidden = tapActive
+
+        hudItem.state = showsScreenNotification ? .on : .off
 
         updateLoginItem()
     }

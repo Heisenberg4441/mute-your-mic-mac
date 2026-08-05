@@ -16,6 +16,15 @@ if pgrep -x MicMute >/dev/null; then
     done
 fi
 
+# Строго до rm -rf: tccutil резолвит bundle ID через LaunchServices, а после
+# удаления бандла резолвить нечего — он ответит «No such bundle identifier»
+# и не сделает ничего.
+echo "→ снимаю запись из «Универсального доступа»"
+tcc_removed=0
+if tccutil reset Accessibility com.mihailkiselev.micmute >/dev/null 2>&1; then
+    tcc_removed=1
+fi
+
 echo "→ удаляю /Applications/MicMute.app"
 rm -rf /Applications/MicMute.app
 
@@ -23,7 +32,10 @@ echo "→ возвращаю клавише диктовку"
 "${HERE}/scripts/uninstall-remap.sh"
 
 echo "→ чищу сохранённое состояние"
+# .state — сохранённая громкость для fallback-механизма,
+# без суффикса — настройки приложения (плашка на экране, автозапуск).
 defaults delete com.mihailkiselev.micmute.state 2>/dev/null || true
+defaults delete com.mihailkiselev.micmute 2>/dev/null || true
 
 cat <<'TXT'
 
@@ -31,7 +43,11 @@ cat <<'TXT'
 
 Если включал «Запускать при входе» — запись могла остаться в
 Системные настройки → Основные → Элементы входа. Убери её там вручную.
-
-Разрешение в «Универсальном доступе» тоже остаётся в списке как
-неработающая запись — можно удалить кнопкой «−».
 TXT
+
+if [[ "${tcc_removed}" -eq 0 ]]; then
+    cat <<'TXT'
+Запись MicMute в «Универсальном доступе» снять автоматически не вышло —
+она осталась в списке как неработающая. Удаляется кнопкой «−».
+TXT
+fi

@@ -19,7 +19,7 @@ MIN_SYSTEM="13.0"
 
 BUNDLE_ID="com.mihailkiselev.micmute"
 # Версию можно задать снаружи — CI подставляет её из имени тега.
-SHORT_VERSION="${MICMUTE_VERSION:-1.0}"
+SHORT_VERSION="${MICMUTE_VERSION:-1.1}"
 BUILD_VERSION="${MICMUTE_BUILD:-1}"
 
 usage() {
@@ -123,16 +123,28 @@ stop_running_instance() {
 if [[ "${mode}" == "install" ]]; then
     echo
     echo "→ установка в /Applications"
+    # shellcheck source=scripts/accessibility-common.sh
+    source "${ROOT}/scripts/accessibility-common.sh"
+
+    # Снимаем подпись ДО замены: по её изменению видно, обесценилось ли
+    # выданное разрешение. Пересборка без правок в исходниках даёт побайтово
+    # тот же бинарь, и тогда трогать разрешение не надо.
+    previous_cdhash="$(app_cdhash /Applications/MicMute.app)"
+
     stop_running_instance
     # /Applications принадлежит группе admin — sudo не нужен.
     rm -rf /Applications/MicMute.app
     cp -R "${APP}" /Applications/
     codesign --verify --strict /Applications/MicMute.app
-    echo "✓ установлено: /Applications/MicMute.app"
+    echo "✓ установлено: /Applications/MicMute.app (версия ${SHORT_VERSION})"
+
+    report_accessibility_change "${previous_cdhash}" "$(app_cdhash /Applications/MicMute.app)"
+
     echo
-    echo "  Запуск: open -a MicMute"
-    echo "  ВАЖНО: при изменении кода TCC считает приложение новым и сбрасывает"
-    echo "  Accessibility — выдать заново. Подробности в README.md."
+    # По пути, а не `open -a MicMute`: после замены бандла имя резолвится
+    # через кэш LaunchServices и может увести к старой копии.
+    echo "  Запуск: open /Applications/MicMute.app"
+    echo "  Подробности про сброс Accessibility — в README.md."
 fi
 
 if [[ "${mode}" == "dist" ]]; then

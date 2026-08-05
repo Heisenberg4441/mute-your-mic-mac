@@ -48,6 +48,25 @@ jobs:
             echo "NSMicrophoneUsageDescription не должен присутствовать" >&2
             exit 1
           fi
+          # Версия в бандле должна совпадать с тегом, иначе релиз уедет
+          # с чужим номером, а по нему пользователь проверяет обновление.
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            test "$(plutil -extract CFBundleShortVersionString raw "${APP}/Contents/Info.plist")" \
+                 = "${GITHUB_REF_NAME#v}"
+          fi
+
+      - name: Проверка shell-скриптов
+        run: |
+          # install.sh и uninstall.sh на раннере не исполняются (им нужны
+          # /Applications и живой пользовательский сеанс), поэтому синтаксис
+          # ловим хотя бы разбором — иначе опечатка в них всплывёт только
+          # у того, кто ставит релиз.
+          for f in build.sh dist-files/*.sh scripts/*.sh; do
+            bash -n "${f}"
+          done
+          # Общая часть про Accessibility нужна установщику из архива —
+          # без неё install.sh упадёт на source.
+          test -f dist/MicMute/scripts/accessibility-common.sh
 
       - name: Проверка CLI
         run: |
